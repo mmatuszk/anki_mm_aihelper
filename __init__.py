@@ -4,12 +4,13 @@ import re
 import socket
 import sys
 import threading
-import time
 import traceback
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
+from anki.errors import NotFoundError
 from aqt import gui_hooks, mw
 from aqt.qt import QAction, QMenu, QMessageBox, QProgressDialog, Qt
 from aqt.utils import showWarning, tooltip
@@ -25,6 +26,8 @@ RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 SINGLE_NOTE_RETRY_ATTEMPTS = 1
 BULK_RETRY_ATTEMPTS = 1
 BULK_RETRY_DELAY_SECONDS = 1.5
+BULK_REQUEST_WORKERS = 4
+BULK_CHUNK_SIZE = 8
 REQUEST_PAYLOAD_LOG_KEY = "_openai_card_updater_request_payload"
 RAW_RESPONSE_LOG_KEY = "_openai_card_updater_raw_response"
 RESPONSE_TAGS_KEY = "Tags"
@@ -636,6 +639,48 @@ def _run_button(editor, button_cfg):
     start_request(1)
 
 
+def _request_bulk_note(config, button_cfg, note_id, prompts, timeout_seconds, cancel_event):
+    provider = button_cfg["provider"]
+    provider_label = _provider_label(provider)
+    retried = 0
+    for attempt in range(BULK_RETRY_ATTEMPTS + 1):
+        if cancel_event.is_set():
+            return None, "cancelled", retried
+        try:
+            response_json = _call_provider(config, button_cfg, prompts, timeout_seconds)
+            break
+        except Exception as err:
+            error_info = _classify_provider_error(provider, err, timeout_seconds)
+            _log_error(
+                config,
+                f"{provider_label} request failed for note {note_id}. {error_info['log_message']}",
+                include_traceback=False,
+            )
+            if attempt < BULK_RETRY_ATTEMPTS and error_info["retryable"]:
+                if cancel_event.wait(BULK_RETRY_DELAY_SECONDS):
+                    return None, "cancelled", retried
+                retried += 1
+                continue
+            status = "timed_out" if error_info["category"] == "timeout" else "failed"
+            return None, status, retried
+
+    output_text = _extract_provider_output_text(button_cfg, response_json)
+    if not output_text:
+        _log_error(config, f"No output text for note {note_id}.")
+        return None, "failed", retried
+
+    try:
+        response = json.loads(output_text)
+    except json.JSONDecodeError:
+        _log_error(config, f"Invalid JSON for note {note_id}.")
+        return None, "failed", retried
+
+    if not isinstance(response, dict) or response.get("success") is not True:
+        _log_debug(config, f"{provider_label} did not report success for note {note_id}.")
+        return None, "failed", retried
+    return response, "success", retried
+
+
 def _run_button_bulk(browser, button_cfg):
     config = _get_config()
     button_cfg = normalize_button(button_cfg)
@@ -657,12 +702,14 @@ def _run_button_bulk(browser, button_cfg):
         showWarning(validation_error)
         return
 
-    note_ids = browser.selectedNotes()
+    note_ids = list(browser.selectedNotes())
     if not note_ids:
         tooltip("No notes selected.", period=3000)
         return
 
+    collection = mw.col
     field_map = button_cfg.get("field_map") or {}
+    tags_mode = button_cfg.get("tags_mode") or "append"
     total = len(note_ids)
     timeout_seconds = _request_timeout_seconds(config)
     cancel_event = threading.Event()
@@ -674,140 +721,114 @@ def _run_button_bulk(browser, button_cfg):
     progress_dialog.canceled.connect(cancel_event.set)
     progress_dialog.show()
 
-    def task():
-        result = {
-            "updated": 0,
-            "skipped": 0,
-            "failed": 0,
-            "cancelled": False,
-            "retried": 0,
-            "timed_out": 0,
-            "tags_added": 0,
-            "tags_removed": 0,
-        }
-        for idx, note_id in enumerate(note_ids, start=1):
-            if cancel_event.is_set():
-                result["cancelled"] = True
-                break
+    result = dict.fromkeys(
+        ("updated", "skipped", "failed", "retried", "timed_out", "tags_added", "tags_removed"), 0
+    )
+    offset = 0
+    processed = 0
 
-            note = mw.col.get_note(note_id)
+    def advance_progress(count):
+        nonlocal processed
+        processed += count
+        if not cancel_event.is_set():
+            progress_dialog.setLabelText(f"{provider_label} processed {processed}/{total}")
+            progress_dialog.setValue(processed)
 
+    def read_chunk(chunk):
+        requests = {}
+        for note_id in chunk:
+            try:
+                note = collection.get_note(note_id)
+            except NotFoundError:
+                continue
             missing_fields = [f for f in field_map.values() if f not in note]
             if missing_fields:
                 _log_debug(config, f"Skipping note {note_id}: missing fields {missing_fields}")
-                result["skipped"] += 1
                 continue
 
             system_prompt = _expand_fields(button_cfg.get("system_prompt") or "", note, config)
             user_prompt = _expand_fields(button_cfg.get("user_prompt") or "", note, config)
             system_prompt, user_prompt = _ensure_json_instruction(system_prompt, user_prompt)
+            requests[note_id] = (
+                (note.mid, note.items(), tuple(note.tags)),
+                {"system_prompt": system_prompt, "user_prompt": user_prompt},
+            )
+        return requests
 
-            response_json = None
-            for attempt in range(BULK_RETRY_ATTEMPTS + 1):
-                try:
-                    response_json = _call_provider(
-                        config,
-                        button_cfg,
-                        {"system_prompt": system_prompt, "user_prompt": user_prompt},
-                        timeout_seconds,
-                    )
-                    break
-                except Exception as err:
-                    error_info = _classify_provider_error(provider, err, timeout_seconds)
-                    _log_error(
-                        config,
-                        f"{provider_label} request failed for note {note_id}. {error_info['log_message']}",
-                        include_traceback=False,
-                    )
-                    if attempt < BULK_RETRY_ATTEMPTS and error_info["retryable"]:
-                        result["retried"] += 1
-                        _log_debug(
-                            config,
-                            f"Retrying note {note_id} after {BULK_RETRY_DELAY_SECONDS}s due to {error_info['category']} error.",
-                        )
-                        time.sleep(BULK_RETRY_DELAY_SECONDS)
-                        continue
-                    if error_info["category"] == "timeout":
-                        result["timed_out"] += 1
-                    result["failed"] += 1
-                    response_json = None
-                    break
+    def request_chunk(requests):
+        outcomes = {}
+        with ThreadPoolExecutor(max_workers=BULK_REQUEST_WORKERS) as executor:
+            pending = {
+                executor.submit(
+                    _request_bulk_note,
+                    config,
+                    button_cfg,
+                    note_id,
+                    prompts,
+                    timeout_seconds,
+                    cancel_event,
+                ): note_id
+                for note_id, (_, prompts) in requests.items()
+            }
+            for future in as_completed(pending):
+                outcome = future.result()
+                outcomes[pending[future]] = outcome
+                if outcome[1] != "cancelled":
+                    mw.taskman.run_on_main(lambda: advance_progress(1))
+        return outcomes
 
-            if response_json is None:
-                continue
-
-            output_text = _extract_provider_output_text(button_cfg, response_json)
-            if not output_text:
-                _log_error(config, f"No output text for note {note_id}.")
-                result["failed"] += 1
-                continue
-
+    def save_chunk(responses, requests):
+        updated_notes = []
+        skipped = tags_added = tags_removed = 0
+        for note_id, response in responses.items():
             try:
-                response = json.loads(output_text)
-            except json.JSONDecodeError:
-                _log_error(config, f"Invalid JSON for note {note_id}.")
-                result["failed"] += 1
+                note = collection.get_note(note_id)
+            except NotFoundError:
+                skipped += 1
                 continue
 
-            if response.get("success") is not True:
-                _log_debug(config, f"{provider_label} success=false for note {note_id}.")
-                result["failed"] += 1
+            snapshot, _ = requests[note_id]
+            if (note.mid, note.items(), tuple(note.tags)) != snapshot:
+                _log_debug(config, f"Skipping note {note_id}: note changed during the request.")
+                skipped += 1
                 continue
 
-            updated_any = False
             missing_keys = []
             for response_key, field_name in field_map.items():
-                if response_key not in response:
+                if response_key in response:
+                    note[field_name] = str(response[response_key])
+                else:
                     missing_keys.append(response_key)
-                    continue
-                note[field_name] = str(response[response_key])
-                updated_any = True
+            if missing_keys:
+                _log_debug(
+                    config,
+                    f"Missing response keys for note {note_id}: {missing_keys}",
+                )
 
-            tags_mode = button_cfg.get("tags_mode") or "append"
             added_tags, removed_tags, tags_error = _apply_response_tags(
                 note, response, tags_mode
             )
-            if added_tags or removed_tags:
-                updated_any = True
-                result["tags_added"] += len(added_tags)
-                result["tags_removed"] += len(removed_tags)
             if tags_error:
                 _log_debug(config, f"Invalid Tags value for note {note_id}: {tags_error}")
 
-            if missing_keys:
-                _log_debug(config, f"Missing response keys for note {note_id}: {missing_keys}")
-
-            if updated_any:
-                note.flush()
-                result["updated"] += 1
+            if note.items() != snapshot[1] or added_tags or removed_tags:
+                updated_notes.append(note)
+                tags_added += len(added_tags)
+                tags_removed += len(removed_tags)
             else:
-                result["skipped"] += 1
+                skipped += 1
 
-            mw.taskman.run_on_main(
-                lambda i=idx: (
-                    progress_dialog.setLabelText(f"{provider_label} update {i}/{total}"),
-                    progress_dialog.setValue(i),
-                )
-            )
+        if updated_notes:
+            collection.update_notes(updated_notes, skip_undo_entry=True)
+        return len(updated_notes), skipped, tags_added, tags_removed
 
-        return result
-
-    def on_done(future):
-        try:
-            progress_dialog.close()
-        except Exception:
-            pass
-        try:
-            result = future.result()
-        except Exception:
-            _log_error(config, "Bulk update failed.")
-            showWarning("Bulk update failed. See console for details.")
-            return
-
-        try:
-            browser.onReset()
-        except Exception:
-            pass
+    def finish(error=None):
+        progress_dialog.close()
+        if result["updated"] and mw.col is collection:
+            try:
+                browser.onReset()
+            except Exception as err:
+                _log_error(config, f"Unable to refresh the Browser: {err}")
 
         summary = (
             f"Updated: {result['updated']}, Skipped: {result['skipped']}, "
@@ -819,11 +840,79 @@ def _run_button_bulk(browser, button_cfg):
             summary += f", Tags removed: {result['tags_removed']}"
         if result["timed_out"]:
             summary += f", Timeouts: {result['timed_out']}"
-        if result.get("cancelled"):
+        if error:
+            showWarning(f"Bulk update stopped: {error}\n\n{summary}", parent=browser)
+            return
+        if cancel_event.is_set():
             summary = f"Cancelled. {summary}"
         tooltip(summary, period=4000)
 
-    mw.taskman.run_in_background(task, on_done, uses_collection=True)
+    def submit(task, on_success, *, uses_collection):
+        def run():
+            if mw.col is not collection:
+                raise RuntimeError("The collection changed.")
+            return task()
+
+        def on_done(future):
+            try:
+                value = future.result()
+                if mw.col is not collection:
+                    raise RuntimeError("The collection changed.")
+                on_success(value)
+            except Exception as err:
+                _log_error(config, f"Bulk update failed: {err}")
+                finish(str(err) or type(err).__name__)
+
+        mw.taskman.run_in_background(run, on_done, uses_collection=uses_collection)
+
+    def start_next_chunk():
+        nonlocal offset
+        if cancel_event.is_set() or offset >= total:
+            finish()
+            return
+
+        chunk = note_ids[offset:offset + BULK_CHUNK_SIZE]
+        offset += len(chunk)
+
+        def after_read(requests):
+            skipped = len(chunk) - len(requests)
+            result["skipped"] += skipped
+            advance_progress(skipped)
+            if not requests or cancel_event.is_set():
+                start_next_chunk()
+                return
+
+            def after_requests(outcomes):
+                responses = {}
+                for note_id, (response, status, retried) in outcomes.items():
+                    result["retried"] += retried
+                    if status == "success":
+                        responses[note_id] = response
+                    elif status != "cancelled":
+                        result["failed"] += 1
+                        if status == "timed_out":
+                            result["timed_out"] += 1
+
+                # Save successful in-flight responses even after cancellation.
+                if not responses:
+                    start_next_chunk()
+                    return
+
+                def after_save(counts):
+                    for key, count in zip(
+                        ("updated", "skipped", "tags_added", "tags_removed"), counts
+                    ):
+                        result[key] += count
+                    start_next_chunk()
+
+                submit(lambda: save_chunk(responses, requests), after_save, uses_collection=True)
+
+            # Leave Anki's collection worker available for scheduled backups during API waits.
+            submit(lambda: request_chunk(requests), after_requests, uses_collection=False)
+
+        submit(lambda: read_chunk(chunk), after_read, uses_collection=True)
+
+    start_next_chunk()
 
 
 def _add_editor_buttons(buttons, editor):
