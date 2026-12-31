@@ -16,6 +16,7 @@ from aqt.qt import QAction, QMenu, QMessageBox, QProgressDialog, Qt
 from aqt.utils import showWarning, tooltip
 
 from .config_ui import OpenAIConfigDialog, default_log_file_path, normalize_button, normalize_config
+from .pinyin import format_field_value
 
 ADDON_NAME = "OpenAI Card Updater"
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
@@ -511,7 +512,7 @@ def _handle_response(editor, note_id, button_cfg, response_json, config):
         if field_name not in note:
             missing_fields.append(field_name)
             continue
-        note[field_name] = str(result[response_key])
+        note[field_name] = format_field_value(button_cfg["name"], response_key, result[response_key])
         updated_fields.append(field_name)
 
     tags_mode = button_cfg.get("tags_mode") or "append"
@@ -796,7 +797,7 @@ def _run_button_bulk(browser, button_cfg):
             missing_keys = []
             for response_key, field_name in field_map.items():
                 if response_key in response:
-                    note[field_name] = str(response[response_key])
+                    note[field_name] = format_field_value(button_cfg["name"], response_key, response[response_key])
                 else:
                     missing_keys.append(response_key)
             if missing_keys:
