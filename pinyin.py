@@ -1,4 +1,4 @@
-"""Correct CV tone colors without changing the generated pronunciation."""
+"""Correct CV and CG tone colors without changing the generated pronunciation."""
 
 import re
 import unicodedata
@@ -22,6 +22,6 @@ def _correct_span(match):
 
 def format_field_value(button_name, key, value):
     text = str(value)
-    if button_name == "CV" and key in {"pinyin", "example_pinyin", "notes"}:
+    if button_name in {"CV", "CG"} and key in {"pinyin", "example_pinyin", "notes"}:
         return _TONE_SPAN.sub(_correct_span, text)
     return text
